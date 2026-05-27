@@ -1,80 +1,70 @@
+# -*- coding: utf-8 -*-
 import asyncio
 import websockets
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import threading
 import queue
+import os
 from urllib.parse import unquote
- 
-command_queue = queue.Queue()
+
+WS_PORT   = int(os.environ.get("PORT", 8765))
+HTTP_PORT = int(os.environ.get("HTTP_PORT", 8080))
+
+command_queue     = queue.Queue()
 connected_clients = set()
- 
-# ----- WebSocket -----
+
 async def handle_websocket(websocket, path):
     connected_clients.add(websocket)
-    print(f"[WS] Клиент подключился. Всего: {len(connected_clients)}")
+    print(f"[+] Minecraft connected! Clients: {len(connected_clients)}", flush=True)
     try:
-        async for message in websocket:
+        async for _ in websocket:
             pass
     finally:
         connected_clients.discard(websocket)
-        print(f"[WS] Клиент отключился. Всего: {len(connected_clients)}")
- 
+        print(f"[-] Client disconnected. Clients: {len(connected_clients)}", flush=True)
+
 async def broadcaster():
+    loop = asyncio.get_event_loop()
     while True:
-        cmd = await asyncio.get_event_loop().run_in_executor(None, command_queue.get)
-        print(f"[WS] Отправляю команду {len(connected_clients)} клиентам: {cmd}")
-        for ws in connected_clients.copy():
+        cmd = await loop.run_in_executor(None, command_queue.get)
+        if not connected_clients:
+            print(f"[!] No clients connected", flush=True)
+            continue
+        print(f"[->] Sending: {cmd}", flush=True)
+        for ws in list(connected_clients):
             try:
                 await ws.send(cmd)
-            except:
+            except Exception:
                 connected_clients.discard(ws)
- 
-async def start_ws_server():
-    async with websockets.serve(handle_websocket, "0.0.0.0", 8765):
-        print("WebSocket сервер запущен на порту 8765")
-        await asyncio.Future()
- 
-# ----- HTTP -----
+
+async def ws_main():
+    async with websockets.serve(handle_websocket, "0.0.0.0", WS_PORT):
+        print(f"[WS] Listening on port {WS_PORT}", flush=True)
+        await asyncio.gather(asyncio.Future(), broadcaster())
+
 class CommandHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith('/cmd='):
-            # ИСПРАВЛЕНО: декодируем %20 и прочие escape-последовательности
             command = unquote(self.path[5:])
-            print(f"[HTTP] Получена команда: {command}")
+            print(f"[HTTP] Command: {command}", flush=True)
             command_queue.put(command)
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(f"Команда '{command}' отправлена клиентам".encode("utf-8"))
+            self.wfile.write(f"OK: {command} (clients: {len(connected_clients)})".encode())
         else:
-            self.send_response(400)
+            self.send_response(200)
             self.end_headers()
-            self.wfile.write("Использование: /cmd=<команда>".encode("utf-8"))
- 
-    def log_message(self, format, *args):
+            self.wfile.write(f"Clients connected: {len(connected_clients)}".encode())
+
+    def log_message(self, *args):
         pass
- 
+
 def run_http_server():
-    httpd = HTTPServer(('0.0.0.0', 8080), CommandHandler)
-    print("HTTP-сервер запущен на порту 8080")
+    httpd = HTTPServer(('0.0.0.0', HTTP_PORT), CommandHandler)
+    print(f"[HTTP] Listening on port {HTTP_PORT}", flush=True)
     httpd.serve_forever()
- 
-# ----- Ngrok (опционально) -----
-def start_ngrok():
-    try:
-        from pyngrok import ngrok
-        tcp_tunnel = ngrok.connect(8765, "tcp")
-        print(f"Публичный адрес для мода: {tcp_tunnel.public_url.replace('tcp://', 'ws://')}")
-    except ImportError:
-        print("pyngrok не установлен.")
-    except Exception as e:
-        print(f"Ошибка Ngrok: {e}")
- 
+
 if __name__ == "__main__":
-    start_ngrok()
- 
     loop = asyncio.new_event_loop()
-    threading.Thread(target=loop.run_until_complete, args=(start_ws_server(),), daemon=True).start()
-    asyncio.run_coroutine_threadsafe(broadcaster(), loop)
- 
+    threading.Thread(target=loop.run_until_complete, args=(ws_main(),), daemon=True).start()
     run_http_server()
- 
